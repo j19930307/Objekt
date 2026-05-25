@@ -8,7 +8,14 @@ import requests
 from discord import Option, Embed, EmbedField, InputTextStyle
 from dotenv import load_dotenv
 
-from constants import MEMBERS, MEMBERS_LOWER, SEASONS, CARD_NUMBER_REGEX, SEASONS_PREFIX
+from constants import (
+    MEMBERS,
+    MEMBERS_LOWER,
+    SEASONS,
+    CARD_NUMBER_REGEX,
+    SEASONS_PREFIX,
+    TRIPLES_MEMBER_CODES,
+)
 from objekt import Objekt
 
 load_dotenv()
@@ -36,6 +43,22 @@ async def autocomplete_members(ctx: discord.AutocompleteContext):
     """當用戶輸入選項時，提供自動補全建議。"""
     query = ctx.value.lower()  # 取得用戶目前輸入的字串
     return [member for member in MEMBERS if member.lower().startswith(query)]  # 篩選出以目前輸入開頭的選項
+
+
+async def autocomplete_unit_members(ctx: discord.AutocompleteContext):
+    """提供 tripleS unit 成員自動補全建議。"""
+    query = ctx.value.lower()
+    unit_members = list(TRIPLES_MEMBER_CODES.values())
+    selected_member = None
+
+    options = getattr(ctx, "options", None)
+    if isinstance(options, dict):
+        selected_member = options.get("member1")
+
+    if selected_member:
+        unit_members = [member for member in unit_members if member.lower() != selected_member.lower()]
+
+    return [member for member in unit_members if member.lower().startswith(query)]
 
 
 @bot.slash_command(description="查詢 Objekt 資訊")
@@ -72,6 +95,48 @@ async def objekts(ctx: discord.ApplicationContext):
     await ctx.send_modal(SearchModal())
 
 
+@bot.slash_command(description="查詢 Unit Objekt 資訊")
+async def unit(ctx: discord.ApplicationContext,
+               member1: Option(str, description="請選擇第一位成員",
+                               autocomplete=discord.utils.basic_autocomplete(autocomplete_unit_members)),
+               member2: Option(str, description="請選擇第二位成員",
+                               autocomplete=discord.utils.basic_autocomplete(autocomplete_unit_members)),
+               card: Option(str, description="請輸入 unit 卡號，例如 cc602", required=True)):
+    """依兩位 unit 成員與卡號查詢對應的 Objekt 資訊"""
+    normalized_card = normalize_card_number(card)
+    if normalized_card is None:
+        await ctx.respond("卡號輸入錯誤")
+        return
+
+    first_code = get_triples_member_code(member1)
+    second_code = get_triples_member_code(member2)
+    if first_code is None or second_code is None:
+        await ctx.respond("成員輸入錯誤")
+        return
+    if first_code == second_code:
+        await ctx.respond("請選擇兩位不同成員")
+        return
+
+    parsed_card = parse_card_number(normalized_card)
+    if parsed_card is None:
+        await ctx.respond("卡號輸入錯誤")
+        return
+
+    slug = build_unit_slug(parsed_card, first_code, second_code)
+    combo_label = format_unit_combo_label(first_code, second_code)
+
+    await ctx.defer()
+
+    try:
+        objekt = get_objekt_info_by_slug(slug)
+        await ctx.respond(f"{parsed_card.normalized.upper()} {combo_label}")
+        await ctx.respond(embeds=create_embed(objekt))
+        if objekt.frontMedia:
+            await ctx.respond(objekt.frontMedia)
+    except Exception as e:
+        await ctx.respond(f"{slug}: {e}")
+
+
 @bot.listen('on_message')
 async def on_message(message):
     """監聽訊息，若提及機器人則處理查詢"""
@@ -102,6 +167,27 @@ def get_objekt_info(season: str, member: str, collection: str):
     """從 API 獲取 Objekt 資訊"""
     metadata_response = requests.get(f"https://apollo.cafe/api/objekts/metadata/{season}-{member}-{collection}")
     by_slug_response = requests.get(f"https://apollo.cafe/api/objekts/by-slug/{season}-{member}-{collection}")
+
+    if metadata_response.status_code != 200 or by_slug_response.status_code != 200:
+        raise Exception(
+            f"API 回應錯誤 (metadata: {metadata_response.status_code}) (by_slug: {by_slug_response.status_code})")
+
+    metadata = json.loads(metadata_response.text)
+    by_slug = json.loads(by_slug_response.text)
+
+    data = metadata.get("data", {})
+    description = data.get("description", "")
+
+    return Objekt(collection=by_slug["collectionNo"], front_image=by_slug["frontImage"],
+                  back_image=by_slug["backImage"], copies=metadata["total"], description=description,
+                  transferable=metadata["transferable"], percentage=metadata["percentage"],
+                  frontMedia=by_slug["frontMedia"])
+
+
+def get_objekt_info_by_slug(slug: str):
+    """從完整 slug 獲取 Objekt 資訊。"""
+    metadata_response = requests.get(f"https://apollo.cafe/api/objekts/metadata/{slug}")
+    by_slug_response = requests.get(f"https://apollo.cafe/api/objekts/by-slug/{slug}")
 
     if metadata_response.status_code != 200 or by_slug_response.status_code != 200:
         raise Exception(
@@ -317,6 +403,34 @@ def remove_mentions(message):
         if mention == bot.user:
             content = content.replace(mention.mention, "").strip()  # 移除 @bot 並去除前後空白
     return content
+
+
+def build_unit_slug(parsed_card: ParsedCardNumber, left_code: str, right_code: str):
+    """依 unit 成員代碼組合完整 slug。"""
+    first_code, second_code = sort_unit_member_codes(left_code, right_code)
+    return f"{parsed_card.season}-{first_code}-x-{second_code}-{parsed_card.collection}"
+
+
+def get_triples_member_code(member_name: str):
+    """依 tripleS 成員名稱取得對應 s 編號。"""
+    normalized_name = member_name.strip().lower()
+    for code, name in TRIPLES_MEMBER_CODES.items():
+        if name.lower() == normalized_name:
+            return code
+    return None
+
+
+def format_unit_combo_label(left_code: str, right_code: str):
+    """將 unit 成員代碼轉成易讀名稱。"""
+    first_code, second_code = sort_unit_member_codes(left_code, right_code)
+    first_member = TRIPLES_MEMBER_CODES.get(first_code, first_code)
+    second_member = TRIPLES_MEMBER_CODES.get(second_code, second_code)
+    return f"{first_code.upper()} {first_member} x {second_code.upper()} {second_member}"
+
+
+def sort_unit_member_codes(first_code: str, second_code: str):
+    """依 s 編號大小排序 unit 成員代碼。"""
+    return tuple(sorted((first_code, second_code), key=lambda code: int(code[1:])))
 
 
 bot.run(BOT_TOKEN)
