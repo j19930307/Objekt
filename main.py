@@ -177,11 +177,14 @@ def get_objekt_info(season: str, member: str, collection: str):
 
     data = metadata.get("data", {})
     description = data.get("description", "")
+    event_data = data.get("event") or {}
+    event_name = event_data.get("name", "")
+    event_slug = event_data.get("slug", "")
 
     return Objekt(collection=by_slug["collectionNo"], front_image=by_slug["frontImage"],
                   back_image=by_slug["backImage"], copies=metadata["total"], description=description,
                   transferable=metadata["transferable"], percentage=metadata["percentage"],
-                  frontMedia=by_slug["frontMedia"])
+                  frontMedia=by_slug["frontMedia"], event_name=event_name, event_slug=event_slug)
 
 
 def get_objekt_info_by_slug(slug: str):
@@ -198,11 +201,14 @@ def get_objekt_info_by_slug(slug: str):
 
     data = metadata.get("data", {})
     description = data.get("description", "")
+    event_data = data.get("event") or {}
+    event_name = event_data.get("name", "")
+    event_slug = event_data.get("slug", "")
 
     return Objekt(collection=by_slug["collectionNo"], front_image=by_slug["frontImage"],
                   back_image=by_slug["backImage"], copies=metadata["total"], description=description,
                   transferable=metadata["transferable"], percentage=metadata["percentage"],
-                  frontMedia=by_slug["frontMedia"])
+                  frontMedia=by_slug["frontMedia"], event_name=event_name, event_slug=event_slug)
 
 
 def create_embed(objekt: Objekt):
@@ -214,11 +220,17 @@ def create_embed(objekt: Objekt):
     percentage = EmbedField(name="可傳率", value=f"{objekt.percentage}%", inline=True)
     transferable = EmbedField(name="可傳量", value=objekt.transferable, inline=True)
     description = EmbedField(name="說明", value=objekt.description)
+
     # 可傳率為 100% 時，則不顯示可傳資訊
     if objekt.copies == objekt.transferable:
         fields = [collection, copies, description]
     else:
         fields = [collection, copies, space, percentage, transferable, space, description]
+
+    if objekt.event_name:
+        event_value = f"[{objekt.event_name}](https://apollo.cafe/events/{objekt.event_slug})" if objekt.event_slug else objekt.event_name
+        fields.append(EmbedField(name="活動", value=event_value, inline=False))
+
     # Embed url 相同，會將兩張圖片合併顯示在第一個 Embed
     embeds = [Embed(url="https://www.google.com", image=objekt.front_image, fields=fields)]
     if objekt.back_image and objekt.back_image.strip():

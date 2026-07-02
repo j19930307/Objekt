@@ -11,6 +11,8 @@ class Objekt:
     transferable: str  # 可傳數量
     percentage: str  # 可傳率
     frontMedia: str
+    event_name: str = ""
+    event_slug: str = ""
 
     def __str__(self):
         return f"""Collection: {self.collection}
@@ -20,4 +22,6 @@ class Objekt:
         Description: {self.description}
         Transferable: {self.transferable}
         Percentage: {self.percentage}
-        Front Media: {self.frontMedia}"""
+        Front Media: {self.frontMedia}
+        Event Name: {self.event_name}
+        Event Slug: {self.event_slug}"""
