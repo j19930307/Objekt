@@ -1,14 +1,15 @@
-import json
+import asyncio
 import os
 import re
 from dataclasses import dataclass
 
+import aiohttp
 import discord
-import requests
-from discord import Option, Embed, EmbedField, InputTextStyle
+from discord import Option, InputTextStyle
 from dotenv import load_dotenv
 
 from constants import (
+    ARTMS_MEMBERS,
     MEMBERS,
     MEMBERS_LOWER,
     SEASONS,
@@ -20,6 +21,8 @@ from objekt import Objekt
 
 load_dotenv()
 BOT_TOKEN = os.environ["BOT_TOKEN"]
+MAX_CONCURRENT_REQUESTS = 8
+API_TIMEOUT = aiohttp.ClientTimeout(total=15)
 
 bot = discord.Bot()
 
@@ -73,20 +76,19 @@ async def objekt(ctx: discord.ApplicationContext,
         await ctx.respond("卡號輸入錯誤")
     else:
         await ctx.defer()
-        error_message = []
-        for parsed_card in parsed_cards:
-            try:
-                objekt = get_objekt_info(parsed_card.season, member.lower(), parsed_card.collection)
-                if objekt is None:
-                    error_message.append(f"{member} {parsed_card.season[0]}{parsed_card.collection} 查無資訊")
-                else:
-                    await ctx.respond(embeds=create_embed(objekt))
-                    if objekt.frontMedia:
-                        await ctx.respond(objekt.frontMedia)
-                if error_message:
-                    await ctx.respond("\n".join(error_message))
-            except Exception as e:
-                await ctx.respond(str(e))
+        query_items = [
+            (
+                f"{member} {parsed_card.normalized.upper()}",
+                f"{parsed_card.season}-{member.lower()}-{parsed_card.collection}",
+            )
+            for parsed_card in parsed_cards
+        ]
+        fetched_objekts, error_message = await fetch_objekts_concurrently(query_items)
+
+        for group in group_objekts_for_display(fetched_objekts):
+            await ctx.respond(view=create_objekt_group_view(group))
+        if error_message:
+            await ctx.respond("\n".join(error_message))
 
 
 @bot.slash_command(description="查詢多筆 Objekt 資訊")
@@ -128,11 +130,10 @@ async def unit(ctx: discord.ApplicationContext,
     await ctx.defer()
 
     try:
-        objekt = get_objekt_info_by_slug(slug)
-        await ctx.respond(f"{parsed_card.normalized.upper()} {combo_label}")
-        await ctx.respond(embeds=create_embed(objekt))
-        if objekt.frontMedia:
-            await ctx.respond(objekt.frontMedia)
+        objekt = await get_objekt_info_by_slug(slug)
+        await ctx.respond(
+            view=create_objekt_view(objekt, title=f"{parsed_card.normalized.upper()} {combo_label}")
+        )
     except Exception as e:
         await ctx.respond(f"{slug}: {e}")
 
@@ -143,37 +144,142 @@ async def on_message(message):
     await listen_message(message)
 
 
-class SearchModal(discord.ui.Modal):
-    """Discord UI Modal 用於輸入查詢多筆 Objekt 資訊"""
+class SearchModal(discord.ui.DesignerModal):
+    """Discord Components V2 DesignerModal，支援成員下拉多選與自訂多行查詢"""
 
     def __init__(self):
-        super().__init__(title="查詢多筆 Objekt 資訊")
-        self.add_item(
-            discord.ui.InputText(
-                style=InputTextStyle.long,
-                label="請輸入查詢內容",
-                placeholder="輸入範例：\nJiwoo B208 c208 C315\nchaeyeon c315,b207,b208"
-            )
+        self.triples_select = discord.ui.Select(
+            placeholder="選擇 tripleS 成員（可多選）",
+            min_values=1,
+            max_values=len(TRIPLES_MEMBER_CODES),
+            required=False,
+            options=[
+                discord.SelectOption(label=f"{code.upper()} {name}", value=name)
+                for code, name in TRIPLES_MEMBER_CODES.items()
+            ],
+        )
+        self.artms_select = discord.ui.Select(
+            placeholder="選擇 ARTMS 成員（可多選）",
+            min_values=1,
+            max_values=len(ARTMS_MEMBERS),
+            required=False,
+            options=[
+                discord.SelectOption(label=name, value=name)
+                for name in ARTMS_MEMBERS
+            ],
+        )
+        self.cards_input = discord.ui.InputText(
+            style=InputTextStyle.short,
+            placeholder="例如：dd323-dd325 或 b208 c315",
+            required=False,
+        )
+        self.custom_input = discord.ui.InputText(
+            style=InputTextStyle.long,
+            placeholder="JiWoo b208 c315\nChaeYeon c315,b207,b208",
+            required=False,
+        )
+        super().__init__(
+            discord.ui.Label(
+                "tripleS 成員",
+                self.triples_select,
+                description="可多選，搭配下方「卡號」欄使用",
+            ),
+            discord.ui.Label(
+                "ARTMS 成員",
+                self.artms_select,
+                description="可多選，搭配下方「卡號」欄使用",
+            ),
+            discord.ui.Label(
+                "卡號",
+                self.cards_input,
+                description="支援多筆與區間（如 dd323-dd325）",
+            ),
+            discord.ui.Label(
+                "自訂多行查詢（選填）",
+                self.custom_input,
+                description="不同成員查不同卡號或直接貼上清單時使用",
+            ),
+            title="查詢多筆 Objekt 資訊",
         )
 
     async def callback(self, interaction: discord.Interaction):
         """處理使用者輸入後的回應"""
-        await interaction.response.send_message(self.children[0].value)
+        selected_members = list(self.triples_select.values) + list(self.artms_select.values)
+        cards_text = (self.cards_input.value or "").strip()
+        custom_text = (self.custom_input.value or "").strip()
+
+        if selected_members and not cards_text:
+            await interaction.response.send_message(
+                "已選擇成員，請同時填寫「卡號」欄位。", ephemeral=True
+            )
+            return
+        if cards_text and not selected_members and not custom_text:
+            await interaction.response.send_message(
+                "已輸入卡號，請至少選擇一位成員（或改填下方自訂多行查詢）。", ephemeral=True
+            )
+            return
+
+        lines: list[str] = []
+        if selected_members and cards_text:
+            lines.append(f"{' '.join(selected_members)} {cards_text}")
+        if custom_text:
+            lines.append(custom_text)
+
+        if not lines:
+            await interaction.response.send_message(
+                "請至少選擇成員與卡號，或填寫自訂多行查詢。", ephemeral=True
+            )
+            return
+
+        input_text = "\n".join(lines)
+        await interaction.response.send_message(f"{input_text}\n-# ⏳ 查詢中，請稍後...")
         sent_message = await interaction.original_response()
-        await send_objekt_info_to_discord(message=sent_message, input_text=self.children[0].value)
+        try:
+            await send_objekt_info_to_discord(message=sent_message, input_text=input_text)
+        finally:
+            try:
+                await sent_message.edit(content=input_text)
+            except discord.HTTPException:
+                pass
 
 
-def get_objekt_info(season: str, member: str, collection: str):
+async def get_objekt_info(
+    season: str,
+    member: str,
+    collection: str,
+    session: aiohttp.ClientSession | None = None,
+) -> Objekt:
     """從 API 獲取 Objekt 資訊"""
-    metadata_response = requests.get(f"https://apollo.cafe/api/objekts/metadata/{season}-{member}-{collection}")
-    by_slug_response = requests.get(f"https://apollo.cafe/api/objekts/by-slug/{season}-{member}-{collection}")
+    return await get_objekt_info_by_slug(f"{season}-{member}-{collection}", session=session)
 
-    if metadata_response.status_code != 200 or by_slug_response.status_code != 200:
+
+async def get_objekt_info_by_slug(
+    slug: str,
+    session: aiohttp.ClientSession | None = None,
+) -> Objekt:
+    """從完整 slug 非同步獲取 Objekt 資訊。"""
+    if session is None:
+        async with aiohttp.ClientSession(timeout=API_TIMEOUT) as temp_session:
+            return await get_objekt_info_by_slug(slug, session=temp_session)
+
+    metadata_url = f"https://apollo.cafe/api/objekts/metadata/{slug}"
+    by_slug_url = f"https://apollo.cafe/api/objekts/by-slug/{slug}"
+
+    async def fetch_json(url: str):
+        async with session.get(url) as response:
+            status = response.status
+            payload = await response.json() if status == 200 else None
+            return status, payload
+
+    (metadata_status, metadata), (by_slug_status, by_slug) = await asyncio.gather(
+        fetch_json(metadata_url),
+        fetch_json(by_slug_url),
+    )
+
+    if metadata_status != 200 or by_slug_status != 200:
         raise Exception(
-            f"API 回應錯誤 (metadata: {metadata_response.status_code}) (by_slug: {by_slug_response.status_code})")
-
-    metadata = json.loads(metadata_response.text)
-    by_slug = json.loads(by_slug_response.text)
+            f"API 回應錯誤 (metadata: {metadata_status}) (by_slug: {by_slug_status})"
+        )
 
     data = metadata.get("data", {})
     description = data.get("description", "")
@@ -181,61 +287,220 @@ def get_objekt_info(season: str, member: str, collection: str):
     event_name = event_data.get("name", "")
     event_slug = event_data.get("slug", "")
 
-    return Objekt(collection=by_slug["collectionNo"], front_image=by_slug["frontImage"],
-                  back_image=by_slug["backImage"], copies=metadata["total"], description=description,
-                  transferable=metadata["transferable"], percentage=metadata["percentage"],
-                  frontMedia=by_slug["frontMedia"], event_name=event_name, event_slug=event_slug)
+    return Objekt(
+        collection=by_slug["collectionNo"],
+        front_image=by_slug["frontImage"],
+        back_image=by_slug["backImage"],
+        copies=metadata["total"],
+        description=description,
+        transferable=metadata["transferable"],
+        percentage=metadata["percentage"],
+        frontMedia=by_slug["frontMedia"],
+        event_name=event_name,
+        event_slug=event_slug,
+        collection_id=by_slug.get("collectionId") or "",
+        background_color=by_slug.get("backgroundColor") or "",
+        member=by_slug.get("member") or "",
+        season=by_slug.get("season") or "",
+    )
 
 
-def get_objekt_info_by_slug(slug: str):
-    """從完整 slug 獲取 Objekt 資訊。"""
-    metadata_response = requests.get(f"https://apollo.cafe/api/objekts/metadata/{slug}")
-    by_slug_response = requests.get(f"https://apollo.cafe/api/objekts/by-slug/{slug}")
+async def fetch_objekts_concurrently(
+    query_items: list[tuple[str, str]],
+) -> tuple[list[Objekt], list[str]]:
+    """併發查詢多筆 Objekt，保留原始順序並彙整錯誤訊息。"""
+    if not query_items:
+        return [], []
 
-    if metadata_response.status_code != 200 or by_slug_response.status_code != 200:
-        raise Exception(
-            f"API 回應錯誤 (metadata: {metadata_response.status_code}) (by_slug: {by_slug_response.status_code})")
+    semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
 
-    metadata = json.loads(metadata_response.text)
-    by_slug = json.loads(by_slug_response.text)
+    async with aiohttp.ClientSession(timeout=API_TIMEOUT) as session:
+        async def fetch_one(slug: str) -> Objekt:
+            async with semaphore:
+                return await get_objekt_info_by_slug(slug, session=session)
 
-    data = metadata.get("data", {})
-    description = data.get("description", "")
-    event_data = data.get("event") or {}
-    event_name = event_data.get("name", "")
-    event_slug = event_data.get("slug", "")
+        results = await asyncio.gather(
+            *(fetch_one(slug) for _, slug in query_items),
+            return_exceptions=True,
+        )
 
-    return Objekt(collection=by_slug["collectionNo"], front_image=by_slug["frontImage"],
-                  back_image=by_slug["backImage"], copies=metadata["total"], description=description,
-                  transferable=metadata["transferable"], percentage=metadata["percentage"],
-                  frontMedia=by_slug["frontMedia"], event_name=event_name, event_slug=event_slug)
+    fetched_objekts: list[Objekt] = []
+    error_messages: list[str] = []
+    for (label, _), result in zip(query_items, results):
+        if isinstance(result, Exception):
+            error_messages.append(f"{label}: {result}")
+        elif result is None:
+            error_messages.append(f"{label} 查無資訊")
+        else:
+            fetched_objekts.append(result)
+
+    return fetched_objekts, error_messages
 
 
-def create_embed(objekt: Objekt):
-    """建立 Discord Embed 以顯示 Objekt 資訊"""
-    collection = EmbedField(name="編號", value=objekt.collection, inline=True)
-    copies = EmbedField(name="發行量", value=str(objekt.copies), inline=True)
-    # 排版用空白欄位
-    space = EmbedField(name="\u200B", value="\u200B", inline=True)
-    percentage = EmbedField(name="可傳率", value=f"{objekt.percentage}%", inline=True)
-    transferable = EmbedField(name="可傳量", value=objekt.transferable, inline=True)
-    description = EmbedField(name="說明", value=objekt.description)
+def parse_hex_color(color_value: str) -> discord.Colour | None:
+    """將 #RRGGBB 色碼轉換為 discord.Colour。"""
+    if not color_value:
+        return None
+    cleaned = color_value.strip().lstrip("#")
+    if len(cleaned) != 6:
+        return None
+    try:
+        return discord.Colour(int(cleaned, 16))
+    except ValueError:
+        return None
 
-    # 可傳率為 100% 時，則不顯示可傳資訊
-    if objekt.copies == objekt.transferable:
-        fields = [collection, copies, description]
-    else:
-        fields = [collection, copies, space, percentage, transferable, space, description]
 
-    if objekt.event_name:
-        event_value = f"[{objekt.event_name}](https://apollo.cafe/events/{objekt.event_slug})" if objekt.event_slug else objekt.event_name
-        fields.append(EmbedField(name="活動", value=event_value, inline=False))
+def format_count(value) -> str:
+    """格式化數量顯示，加上千分位逗號。"""
+    if isinstance(value, int):
+        return f"{value:,}"
+    if isinstance(value, str) and value.isdigit():
+        return f"{int(value):,}"
+    return str(value)
 
-    # Embed url 相同，會將兩張圖片合併顯示在第一個 Embed
-    embeds = [Embed(url="https://www.google.com", image=objekt.front_image, fields=fields)]
+
+def build_stats_text(objekt: Objekt, include_collection: bool = False) -> str:
+    """組合發行量與可傳量文字；可傳率為 100% 時不顯示可傳資訊。"""
+    copies_text = format_count(objekt.copies)
+    prefix = f"**{objekt.collection}** · " if include_collection else ""
+    if str(objekt.copies) == str(objekt.transferable):
+        return f"{prefix}**發行量** {copies_text}"
+    transferable_text = format_count(objekt.transferable)
+    return f"{prefix}**發行量** {copies_text} · **可傳量** {transferable_text}（{objekt.percentage}%）"
+
+
+def build_media_items(objekt: Objekt) -> list[discord.MediaGalleryItem]:
+    """收集卡片的正反面圖片與動態媒體。"""
+    media_items: list[discord.MediaGalleryItem] = []
+    if objekt.front_image and objekt.front_image.strip():
+        media_items.append(discord.MediaGalleryItem(objekt.front_image, description="Front"))
     if objekt.back_image and objekt.back_image.strip():
-        embeds.append(Embed(url="https://www.google.com", image=objekt.back_image))
-    return embeds
+        media_items.append(discord.MediaGalleryItem(objekt.back_image, description="Back"))
+    if objekt.frontMedia and objekt.frontMedia.strip():
+        media_items.append(discord.MediaGalleryItem(objekt.frontMedia, description="Front Media"))
+    return media_items
+
+
+def build_event_components(objekt: Objekt) -> list[discord.ui.ViewItem]:
+    """建立底部的活動分隔線與活動區塊。"""
+    if not (objekt.event_name and objekt.event_name.strip()):
+        return []
+
+    components: list[discord.ui.ViewItem] = [
+        discord.ui.Separator(divider=True, spacing=discord.SeparatorSpacingSize.small)
+    ]
+    if objekt.event_slug and objekt.event_slug.strip():
+        components.append(
+            discord.ui.Section(
+                discord.ui.TextDisplay(f"**{objekt.event_name}**"),
+                accessory=discord.ui.Button(
+                    style=discord.ButtonStyle.link,
+                    label="查看活動",
+                    url=f"https://apollo.cafe/events/{objekt.event_slug}",
+                ),
+            )
+        )
+    else:
+        components.append(discord.ui.TextDisplay(f"**活動** {objekt.event_name}"))
+    return components
+
+
+def group_objekts_for_display(objekts: list[Objekt], max_group_size: int = 5) -> list[list[Objekt]]:
+    """將同成員且同活動的 Objekt 合併分組，並限制每組張數避免超過 Discord 元件上限。"""
+    grouped: list[list[Objekt]] = []
+    key_to_group: dict[tuple[str, str], list[Objekt]] = {}
+
+    for objekt in objekts:
+        member_key = objekt.member.strip().lower()
+        event_key = objekt.event_slug.strip().lower()
+        if member_key and event_key:
+            group_key = (member_key, event_key)
+            if group_key not in key_to_group:
+                key_to_group[group_key] = []
+                grouped.append(key_to_group[group_key])
+            key_to_group[group_key].append(objekt)
+        else:
+            grouped.append([objekt])
+
+    result: list[list[Objekt]] = []
+    for group in grouped:
+        for i in range(0, len(group), max_group_size):
+            result.append(group[i:i + max_group_size])
+    return result
+
+
+def create_objekt_view(objekt: Objekt, title: str | None = None) -> discord.ui.DesignerView:
+    """建立單張 Objekt 的 Discord Components V2 DesignerView。"""
+    heading = title or objekt.collection_id or objekt.collection
+    header_parts = [f"### {heading}", build_stats_text(objekt)]
+    if objekt.description and objekt.description.strip():
+        header_parts.append(objekt.description.strip())
+
+    container_items: list[discord.ui.ViewItem] = [
+        discord.ui.TextDisplay("\n\n".join(header_parts))
+    ]
+
+    media_items = build_media_items(objekt)
+    if media_items:
+        container_items.append(discord.ui.MediaGallery(*media_items))
+
+    container_items.extend(build_event_components(objekt))
+
+    container = discord.ui.Container(
+        *container_items,
+        color=parse_hex_color(objekt.background_color),
+    )
+    return discord.ui.DesignerView(container, timeout=None, store=False)
+
+
+def create_objekt_group_view(objekts: list[Objekt]) -> discord.ui.DesignerView:
+    """建立單張或同成員同活動合併的 DesignerView。"""
+    if len(objekts) == 1:
+        return create_objekt_view(objekts[0])
+
+    first = objekts[0]
+    seasons = list(dict.fromkeys(o.season.strip() for o in objekts if o.season and o.season.strip()))
+    collections_label = "、".join(o.collection for o in objekts)
+    if len(seasons) == 1 and first.member:
+        heading = f"{seasons[0]} {first.member}（{collections_label}）"
+    elif first.member:
+        heading = f"{first.member}（{collections_label}）"
+    else:
+        heading = collections_label
+
+    descriptions = [o.description.strip() for o in objekts if o.description and o.description.strip()]
+    shared_description = (
+        descriptions[0]
+        if len(descriptions) == len(objekts) and len(set(descriptions)) == 1
+        else ""
+    )
+
+    header_parts = [f"### {heading}"]
+    if shared_description:
+        header_parts.append(shared_description)
+
+    container_items: list[discord.ui.ViewItem] = [
+        discord.ui.TextDisplay("\n\n".join(header_parts)),
+        discord.ui.Separator(divider=True, spacing=discord.SeparatorSpacingSize.small),
+    ]
+
+    for objekt in objekts:
+        card_lines = [build_stats_text(objekt, include_collection=True)]
+        if not shared_description and objekt.description and objekt.description.strip():
+            card_lines.append(objekt.description.strip())
+        container_items.append(discord.ui.TextDisplay("\n".join(card_lines)))
+
+        media_items = build_media_items(objekt)
+        if media_items:
+            container_items.append(discord.ui.MediaGallery(*media_items))
+
+    container_items.extend(build_event_components(first))
+
+    container = discord.ui.Container(
+        *container_items,
+        color=parse_hex_color(first.background_color),
+    )
+    return discord.ui.DesignerView(container, timeout=None, store=False)
 
 
 async def listen_message(message):
@@ -260,22 +525,19 @@ async def send_objekt_info_to_discord(message, input_text: str):
     if not member_cards:
         error_message.append("輸入內容無法解析")
     else:
-        for name, parsed_cards in member_cards.items():
-            for parsed_card in parsed_cards:
-                try:
-                    objekt = get_objekt_info(
-                        season=parsed_card.season,
-                        member=name,
-                        collection=parsed_card.collection,
-                    )
-                    if objekt is None:
-                        error_message.append(f"{name} {parsed_card.season[0]}{parsed_card.collection} 查無資訊")
-                    else:
-                        await message.reply(embeds=create_embed(objekt), mention_author=False)
-                        if objekt.frontMedia:
-                            await message.reply(objekt.frontMedia, mention_author=False)
-                except Exception as e:
-                    await message.reply(str(e))
+        query_items = [
+            (
+                f"{name} {parsed_card.normalized.upper()}",
+                f"{parsed_card.season}-{name}-{parsed_card.collection}",
+            )
+            for name, parsed_cards in member_cards.items()
+            for parsed_card in parsed_cards
+        ]
+        fetched_objekts, fetch_errors = await fetch_objekts_concurrently(query_items)
+        error_message.extend(fetch_errors)
+
+        for group in group_objekts_for_display(fetched_objekts):
+            await message.reply(view=create_objekt_group_view(group), mention_author=False)
     if error_message:  # 如果有錯誤訊息
         await message.reply(content="\n".join(error_message), mention_author=False)
 
