@@ -145,7 +145,7 @@ async def on_message(message):
 
 
 class SearchModal(discord.ui.DesignerModal):
-    """Discord Components V2 DesignerModal，支援成員下拉多選與自訂多行查詢"""
+    """Discord Components V2 DesignerModal，支援成員下拉多選與卡號查詢"""
 
     def __init__(self):
         self.triples_select = discord.ui.Select(
@@ -171,12 +171,7 @@ class SearchModal(discord.ui.DesignerModal):
         self.cards_input = discord.ui.InputText(
             style=InputTextStyle.short,
             placeholder="例如：dd323-dd325 或 b208 c315",
-            required=False,
-        )
-        self.custom_input = discord.ui.InputText(
-            style=InputTextStyle.long,
-            placeholder="JiWoo b208 c315\nChaeYeon c315,b207,b208",
-            required=False,
+            required=True,
         )
         super().__init__(
             discord.ui.Label(
@@ -194,11 +189,6 @@ class SearchModal(discord.ui.DesignerModal):
                 self.cards_input,
                 description="支援多筆與區間（如 dd323-dd325）",
             ),
-            discord.ui.Label(
-                "自訂多行查詢（選填）",
-                self.custom_input,
-                description="不同成員查不同卡號或直接貼上清單時使用",
-            ),
             title="查詢多筆 Objekt 資訊",
         )
 
@@ -206,32 +196,19 @@ class SearchModal(discord.ui.DesignerModal):
         """處理使用者輸入後的回應"""
         selected_members = list(self.triples_select.values) + list(self.artms_select.values)
         cards_text = (self.cards_input.value or "").strip()
-        custom_text = (self.custom_input.value or "").strip()
 
-        if selected_members and not cards_text:
+        if not selected_members:
             await interaction.response.send_message(
-                "已選擇成員，請同時填寫「卡號」欄位。", ephemeral=True
+                "請至少選擇一位成員。", ephemeral=True
             )
             return
-        if cards_text and not selected_members and not custom_text:
+        if not cards_text:
             await interaction.response.send_message(
-                "已輸入卡號，請至少選擇一位成員（或改填下方自訂多行查詢）。", ephemeral=True
-            )
-            return
-
-        lines: list[str] = []
-        if selected_members and cards_text:
-            lines.append(f"{' '.join(selected_members)} {cards_text}")
-        if custom_text:
-            lines.append(custom_text)
-
-        if not lines:
-            await interaction.response.send_message(
-                "請至少選擇成員與卡號，或填寫自訂多行查詢。", ephemeral=True
+                "請輸入卡號。", ephemeral=True
             )
             return
 
-        input_text = "\n".join(lines)
+        input_text = f"{' '.join(selected_members)} {cards_text}"
         await interaction.response.send_message(f"{input_text}\n-# ⏳ 查詢中，請稍後...")
         sent_message = await interaction.original_response()
         try:
